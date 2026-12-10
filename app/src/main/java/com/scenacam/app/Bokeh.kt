@@ -18,7 +18,14 @@ import java.util.concurrent.Executor
 import kotlin.math.abs
 
 /** Dimensiunile cu care lucrează extensia Bokeh a producătorului. */
-data class BokehInfo(val previewSize: Size, val jpegSize: Size)
+data class BokehInfo(
+    val previewSize: Size,
+    val jpegSize: Size,
+    /** Extensia acceptă compensarea de expunere (bara de luminozitate). */
+    val evSupported: Boolean,
+    /** Extensia acceptă zoomul. */
+    val zoomSupported: Boolean
+)
 
 @TargetApi(31)
 object BokehSupport {
@@ -44,7 +51,21 @@ object BokehSupport {
                 ?: previews.filter { it.width <= 1920 }.maxByOrNull { it.width.toLong() * it.height }
                 ?: previews.minByOrNull { it.width.toLong() * it.height }
                 ?: return null
-            BokehInfo(preview, jpeg)
+            val keys: Set<CaptureRequest.Key<*>> = if (Build.VERSION.SDK_INT >= 33) {
+                try {
+                    ext.getAvailableCaptureRequestKeys(EXTENSION)
+                } catch (e: Exception) {
+                    emptySet()
+                }
+            } else {
+                emptySet()
+            }
+            BokehInfo(
+                preview,
+                jpeg,
+                keys.contains(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION),
+                keys.contains(CaptureRequest.CONTROL_ZOOM_RATIO)
+            )
         } catch (e: Exception) {
             null
         }
@@ -110,25 +131,27 @@ class BokehSession(
         }
     }
 
-    fun applyPreview(device: CameraDevice, preview: Surface, zoom: Float) {
+    fun applyPreview(device: CameraDevice, preview: Surface, zoom: Float, evSteps: Int) {
         val s = session ?: return
         try {
             val b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(preview)
             setZoom(b, zoom)
+            setEv(b, evSteps)
             s.setRepeatingRequest(b.build(), executor, object : CameraExtensionSession.ExtensionCaptureCallback() {})
         } catch (e: Exception) {
             // sesiunea a fost închisă între timp
         }
     }
 
-    fun capture(device: CameraDevice, jpeg: Surface, zoom: Float, jpegOrientation: Int) {
+    fun capture(device: CameraDevice, jpeg: Surface, zoom: Float, jpegOrientation: Int, evSteps: Int) {
         val s = session ?: throw IllegalStateException("sesiunea Bokeh nu e pregătită")
         val b = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         b.addTarget(jpeg)
         b.set(CaptureRequest.JPEG_QUALITY, 97.toByte())
         b.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
         setZoom(b, zoom)
+        setEv(b, evSteps)
         s.capture(b.build(), executor, object : CameraExtensionSession.ExtensionCaptureCallback() {
             override fun onCaptureFailed(session: CameraExtensionSession, request: CaptureRequest) {
                 events.onBokehCaptureFailed()
@@ -146,6 +169,12 @@ class BokehSession(
         } catch (ignored: Exception) {
         }
         session = null
+    }
+
+    private fun setEv(b: CaptureRequest.Builder, evSteps: Int) {
+        if (evSteps != 0 && keys.contains(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION)) {
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps)
+        }
     }
 
     private fun setZoom(b: CaptureRequest.Builder, zoom: Float) {

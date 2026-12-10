@@ -21,7 +21,12 @@ interface PixelSource {
  *
  * Nu depinde de Android, deci poate fi testat pe orice calculator.
  */
-class FrameStacker(val width: Int, val height: Int) {
+class FrameStacker(
+    val width: Int,
+    val height: Int,
+    /** Multiplicator al luminozității finale (2^EV din bara de luminozitate); 1 = automat. */
+    private val brightness: Float = 1f
+) {
 
     private val n = width * height
     private var sumR = ShortArray(n)
@@ -100,11 +105,14 @@ class FrameStacker(val width: Int, val height: Int) {
         }
         val mean = if (samples == 0) 128f else total.toFloat() / samples
         // Factorul care aduce luminanța medie la țintă, pe o curbă care lasă albul pe loc.
-        lift = if (mean >= LIFT_BELOW) {
+        val liftTarget = (LIFT_TARGET * brightness).coerceIn(30f, 170f)
+        val liftBelow = (LIFT_BELOW * brightness).coerceIn(25f, 160f)
+        lift = if (mean >= liftBelow) {
             1f
         } else {
             val m = max(mean, 10f)
-            (LIFT_TARGET * (1f - m / 255f) / (m * (1f - LIFT_TARGET / 255f))).coerceIn(1f, MAX_LIFT)
+            val maxLift = (MAX_LIFT * Math.sqrt(brightness.toDouble()).toFloat()).coerceIn(1.5f, 6.5f)
+            (liftTarget * (1f - m / 255f) / (m * (1f - liftTarget / 255f))).coerceIn(1f, maxLift)
         }
 
         // Tabel de amplificare în funcție de luminanță (x1024). Aceeași amplificare se aplică pe

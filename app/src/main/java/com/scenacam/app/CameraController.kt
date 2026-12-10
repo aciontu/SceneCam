@@ -89,6 +89,10 @@ class CameraController(private val context: Context, private val listener: Liste
             return if (bokeh && info != null) info.previewSize else previewSize
         }
 
+    /** Corecția de luminozitate în modul Bokeh, în pașii aparatului (acolo nu există plan de scenă). */
+    @Volatile
+    var bokehEvSteps = 0
+
     private var bokehSession: BokehSession? = null
     private var bokehInFlight = false
     private var shotFallbackDegrees = -1
@@ -362,6 +366,11 @@ class CameraController(private val context: Context, private val listener: Liste
         }
     }
 
+    /** Retrimite setările previzualizării (de exemplu după o schimbare de luminozitate în modul Bokeh). */
+    fun refreshPreview() {
+        handler?.post { applyPreview() }
+    }
+
     fun setZoom(ratio: Float) {
         val target = ratio.coerceIn(zoomMin, zoomMax)
         handler?.post {
@@ -415,7 +424,7 @@ class CameraController(private val context: Context, private val listener: Liste
                 shotPlan = ShotPlan.DEFAULT.copy(scene = Scene.PORTRAIT)
                 shotFallbackDegrees = orientation
                 try {
-                    bs.capture(dev, reader.surface, zoom, orientation)
+                    bs.capture(dev, reader.surface, zoom, orientation, bokehEvSteps)
                     main.post { listener.onCaptureStarted(2) }
                     h.postDelayed(bokehTimeout, 10000)
                 } catch (e: Exception) {
@@ -556,7 +565,7 @@ class CameraController(private val context: Context, private val listener: Liste
         val surface = previewSurface ?: return
         val bs = bokehSession
         if (bs != null) {
-            bs.applyPreview(dev, surface, zoom)
+            bs.applyPreview(dev, surface, zoom, bokehEvSteps)
             return
         }
         val ses = session ?: return
@@ -744,7 +753,7 @@ class CameraController(private val context: Context, private val listener: Liste
 
     private fun writePhoto(frames: List<ByteArray>, used: ShotPlan, tune: ColorTune, fallbackDegrees: Int) {
         val original = frames[0]
-        val night = if (frames.size > 1) mergeNight(frames, tune) else null
+        val night = if (frames.size > 1) mergeNight(frames, tune, used.userEv) else null
         val merged = night?.second ?: 1
         // Dacă prelucrarea nu reușește, salvăm fotografia neschimbată.
         val bytes = night?.first ?: stylize(original, tune, fallbackDegrees) ?: original
@@ -805,7 +814,7 @@ class CameraController(private val context: Context, private val listener: Liste
      * Mod Noapte: aliniază și combină cadrele rafalei. Întoarce JPEG-ul și numărul de cadre combinate,
      * sau null dacă nu s-a putut (atunci se salvează primul cadru).
      */
-    private fun mergeNight(frames: List<ByteArray>, tune: ColorTune): Pair<ByteArray, Int>? {
+    private fun mergeNight(frames: List<ByteArray>, tune: ColorTune, userEv: Float): Pair<ByteArray, Int>? {
         var stacker: FrameStacker? = null
         var work: Bitmap? = null
         try {
@@ -815,7 +824,9 @@ class CameraController(private val context: Context, private val listener: Liste
             options.inPreferredConfig = Bitmap.Config.ARGB_8888
             for (frame in frames) {
                 val bitmap = BitmapFactory.decodeByteArray(frame, 0, frame.size, options) ?: continue
-                if (stacker == null) stacker = FrameStacker(bitmap.width, bitmap.height)
+                if (stacker == null) {
+                    stacker = FrameStacker(bitmap.width, bitmap.height, Math.pow(2.0, userEv.toDouble()).toFloat())
+                }
                 stacker.add(BitmapSource(bitmap))
                 work?.recycle()
                 work = bitmap

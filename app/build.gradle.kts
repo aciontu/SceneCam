@@ -11,8 +11,8 @@ android {
         applicationId = "com.scenacam.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 10
+        versionName = "1.9"
         ndk {
             // Galaxy A56 este arm64; fără celelalte arhitecturi APK-ul e mult mai mic.
             abiFilters += "arm64-v8a"

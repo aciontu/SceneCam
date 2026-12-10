@@ -21,6 +21,7 @@
     <string name="saved">Salvat în DCIM/ScenaCam · %1$s</string>
     <string name="style_label">Stil: %1$s</string>
     <string name="info">Info</string>
+    <string name="user_ev">tu %1$+.1f</string>
     <string name="bokeh">Bokeh</string>
     <string name="bokeh_scene">🙂  Portret Bokeh</string>
     <string name="bokeh_settings">Fundal estompat de Samsung</string>

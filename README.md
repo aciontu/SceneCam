@@ -17,7 +17,8 @@ Aplicație de cameră pentru Android (gândită pentru Samsung Galaxy A56) care 
   - *Peisaj*: −0,3 EV ca să nu ardă cerul, ISO minim.
   - *Apus*: −0,7 EV și balans de alb „zi", ca să păstreze culorile calde.
 - **Atinge ecranul** pentru focalizare și măsurare într-un punct.
-- **Zoom cu două degete** pe previzualizare; atinge indicatorul (ex. `2.0×`) ca să revii la 1×. Peste 1× zoomul este digital, deci calitatea scade treptat.
+- **Bara de zoom** (orizontală, jos pe imagine): trage de cursor sau folosește două degete; bara e logaritmică, cu marcaje la 2× și 4×. Atinge valoarea (ex. `2.0×`) ca să revii la 1×. Peste 1× zoomul este digital.
+- **Bara de luminozitate** (verticală, în dreapta imaginii): corectează luminozitatea între −2 și +2 EV, peste ce alege AI-ul pentru scenă. Se aplică și în modul Noapte și, dacă telefonul permite, în Bokeh. Atinge valoarea (☀) ca să revii la automat.
 - **Butonul din dreapta** comută între „AI automat" și o scenă aleasă de tine.
 - Pozele se salvează în `DCIM/ScenaCam`, la rezoluția maximă 4:3 a camerei principale.
 

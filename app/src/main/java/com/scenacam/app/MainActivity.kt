@@ -51,6 +51,16 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
     private var surfaceW = 0
     private var surfaceH = 0
     private lateinit var shutter: View
+    private lateinit var zoomBar: View
+    private lateinit var zoomSlider: Slider
+    private lateinit var brightnessBar: View
+    private lateinit var brightnessSlider: Slider
+    private lateinit var brightnessText: TextView
+
+    /** Corecția de luminozitate aleasă cu bara verticală, în trepte EV. */
+    private var userEv = 0f
+    private var lastInput: SceneInput? = null
+    private var lastDetected = Scene.AUTO
 
     private var controller: CameraController? = null
     private lateinit var steadiness: SteadinessMonitor
@@ -98,6 +108,19 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         })
         zoomText.setOnClickListener { applyZoom(1f) }
 
+        zoomBar = findViewById(R.id.zoom_bar)
+        zoomSlider = findViewById(R.id.zoom_slider)
+        zoomSlider.listener = Slider.OnChange { applyZoom(zoomFromSlider(it), fromSlider = true) }
+
+        brightnessBar = findViewById(R.id.brightness_bar)
+        brightnessText = findViewById(R.id.brightness_text)
+        brightnessSlider = findViewById(R.id.brightness_slider)
+        brightnessSlider.vertical = true
+        brightnessSlider.ticks = floatArrayOf(0.5f)
+        brightnessSlider.setValue(0.5f)
+        brightnessSlider.listener = Slider.OnChange { setUserEv(it * 2f * EV_RANGE - EV_RANGE, fromSlider = true) }
+        brightnessText.setOnClickListener { setUserEv(0f) }
+
         val savedStyle = getPreferences(Context.MODE_PRIVATE).getString(PREF_STYLE, null)
         style = PhotoStyle.values().firstOrNull { it.name == savedStyle } ?: PhotoStyle.ORIGINAL
 
@@ -130,19 +153,25 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         bokehButton.visibility = if (controller?.bokehInfo != null) View.VISIBLE else View.GONE
         bokehButton.setOnClickListener { toggleBokeh() }
 
-        // Indicatorul de zoom stă pe previzualizare, exact deasupra butonului Noapte+.
+        // Bara de zoom stă pe previzualizare, cu 8dp deasupra rândului de butoane, oricât de mare e ecranul.
+        // Bara de luminozitate se centrează pe porțiunea de imagine de deasupra ei.
         nightButton.viewTreeObserver.addOnGlobalLayoutListener {
-            if (nightButton.width > 0 && zoomText.width > 0) {
+            if (nightButton.height > 0 && zoomBar.height > 0 && brightnessBar.height > 0) {
                 val night = IntArray(2)
-                val zoomAt = IntArray(2)
+                val barAt = IntArray(2)
                 nightButton.getLocationOnScreen(night)
-                zoomText.getLocationOnScreen(zoomAt)
-                val dx = night[0] + nightButton.width / 2 - (zoomAt[0] + zoomText.width / 2)
-                if (dx > 1 || dx < -1) zoomText.translationX += dx
-                // Pe verticală: cu 8dp deasupra butonului, oriunde ar cădea rândul de butoane pe ecran.
+                zoomBar.getLocationOnScreen(barAt)
                 val gap = (8 * resources.displayMetrics.density).toInt()
-                val dy = night[1] - gap - zoomText.height - zoomAt[1]
-                if (dy > 1 || dy < -1) zoomText.translationY += dy
+                val dy = night[1] - gap - zoomBar.height - barAt[1]
+                if (dy > 1 || dy < -1) zoomBar.translationY += dy
+
+                val frame = findViewById<View>(R.id.preview_frame)
+                val frameAt = IntArray(2)
+                frame.getLocationOnScreen(frameAt)
+                val freeBottom = (barAt[1] + dy) - frameAt[1] - gap
+                val wantedTop = (freeBottom - brightnessBar.height) / 2f
+                val dTop = wantedTop - brightnessBar.top
+                if (dTop > 1 || dTop < -1) brightnessBar.translationY = dTop.coerceAtMost(0f)
             }
         }
         shutter.setOnClickListener { controller?.takePhoto() }
@@ -206,7 +235,9 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         renderMode()
         renderStyle()
         renderNight()
+        setUpZoomTicks()
         applyZoom(1f)
+        setUserEv(0f)
     }
 
     private fun setPreviewAspect(longSide: Int, shortSide: Int) {
@@ -219,11 +250,63 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         nightButton.setTextColor(if (nightEnabled) 0xFFFFD54F.toInt() else 0xFF9E9E9E.toInt())
     }
 
-    private fun applyZoom(ratio: Float) {
+    private fun applyZoom(ratio: Float, fromSlider: Boolean = false) {
         val c = controller ?: return
         zoom = ratio.coerceIn(c.zoomMin, c.zoomMax)
         c.setZoom(zoom)
         zoomText.text = String.format("%.1f×", zoom)
+        if (!fromSlider) zoomSlider.setValue(sliderFromZoom(zoom))
+    }
+
+    /** Bara de zoom e logaritmică: de la 1× la 2× ocupă cât de la 2× la 4×, ca valorile mici să fie ușor de nimerit. */
+    private fun zoomFromSlider(v: Float): Float {
+        val c = controller ?: return 1f
+        if (c.zoomMax <= c.zoomMin) return c.zoomMin
+        return (c.zoomMin * Math.pow((c.zoomMax / c.zoomMin).toDouble(), v.toDouble())).toFloat()
+    }
+
+    private fun sliderFromZoom(z: Float): Float {
+        val c = controller ?: return 0f
+        if (c.zoomMax <= c.zoomMin) return 0f
+        return (Math.log((z / c.zoomMin).toDouble()) / Math.log((c.zoomMax / c.zoomMin).toDouble())).toFloat()
+    }
+
+    private fun setUpZoomTicks() {
+        val c = controller ?: return
+        if (c.zoomMax <= c.zoomMin) {
+            zoomBar.visibility = View.GONE
+            return
+        }
+        zoomSlider.ticks = floatArrayOf(1f, 2f, 4f, 8f)
+            .filter { it > c.zoomMin && it < c.zoomMax }
+            .map { sliderFromZoom(it) }
+            .toFloatArray()
+    }
+
+    /** Corecția de luminozitate: în trepte de 0,1 EV, cu prag în jurul lui 0 ca să revii ușor la automat. */
+    private fun setUserEv(ev: Float, fromSlider: Boolean = false) {
+        val c = controller
+        val step = c?.caps?.evStep?.takeIf { it > 0f } ?: 0.1f
+        var value = (Math.round(ev.coerceIn(-EV_RANGE, EV_RANGE) / step) * step)
+        if (fromSlider && Math.abs(value) < 0.15f) value = 0f
+        userEv = value
+        brightnessText.text = if (value == 0f) "☀ 0.0" else String.format("☀ %+.1f", value)
+        brightnessText.setTextColor(if (value == 0f) 0xFFFFFFFF.toInt() else 0xFFFFD54F.toInt())
+        if (!fromSlider) brightnessSlider.setValue((value + EV_RANGE) / (2f * EV_RANGE))
+        if (c == null) return
+
+        if (bokehOn) {
+            c.bokehEvSteps = Math.round(value / step)
+            c.refreshPreview()
+            return
+        }
+        // Aplicăm imediat, fără să așteptăm următoarea analiză a scenei.
+        val input = lastInput ?: return
+        val scene = forcedScene ?: lastDetected
+        val plan = engine.plan(scene, input, c.caps, userEv)
+        c.setPlan(plan)
+        lastPlan = plan
+        render(plan, input, lastDetected)
     }
 
     private fun renderStyle() {
@@ -271,6 +354,18 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         overlay.clearTap()
         val size = c.activePreviewSize
         setPreviewAspect(size.width, size.height)
+        // În Bokeh, zoomul și luminozitatea merg doar dacă procesarea telefonului le acceptă.
+        val info = c.bokehInfo
+        val zoomOk = !bokehOn || info?.zoomSupported == true
+        val evOk = !bokehOn || info?.evSupported == true
+        zoomSlider.isEnabled = zoomOk
+        zoomText.isEnabled = zoomOk
+        zoomBar.alpha = if (zoomOk) 1f else 0.35f
+        brightnessSlider.isEnabled = evOk
+        brightnessText.isEnabled = evOk
+        brightnessBar.alpha = if (evOk) 1f else 0.35f
+        if (!zoomOk) applyZoom(1f)
+        c.bokehEvSteps = if (evOk) Math.round(userEv / (c.caps.evStep.takeIf { it > 0f } ?: 0.1f)) else 0
         renderBokeh()
         if (size.width == surfaceW && size.height == surfaceH) {
             startCameraIfReady()
@@ -406,9 +501,11 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         )
         val detected = engine.update(input)
         val scene = forcedScene ?: detected
-        val plan = engine.plan(scene, input, c.caps)
+        val plan = engine.plan(scene, input, c.caps, userEv)
         c.setPlan(plan)
         lastPlan = plan
+        lastInput = input
+        lastDetected = detected
 
         overlay.setFaces(result.faces.map { it.sensorRect.sensorToUpright(c.sensorOrientation) })
         render(plan, input, detected)
@@ -476,6 +573,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
             sb.append(getString(R.string.auto_tag))
         }
         if (plan.evSteps != 0) sb.append(" · EV ").append(String.format("%+.1f", plan.evBias))
+        if (plan.userEv != 0f) sb.append(" (").append(getString(R.string.user_ev, plan.userEv)).append(")")
         when (plan.awb) {
             Awb.DAYLIGHT -> sb.append(" · WB ").append(getString(R.string.wb_daylight))
             Awb.CLOUDY -> sb.append(" · WB ").append(getString(R.string.wb_cloudy))
@@ -498,6 +596,9 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         private const val REQUEST_CAMERA = 1
         private const val PREF_STYLE = "style"
         private const val PREF_NIGHT = "night"
+
+        /** Bara de luminozitate merge de la -2 la +2 EV. */
+        private const val EV_RANGE = 2f
 
         /** Volumul sunetului de declanșator (1 = volumul sunetelor de sistem ale telefonului). */
         private const val CLICK_VOLUME = 0.5f

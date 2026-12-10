@@ -141,7 +141,9 @@ data class ShotPlan(
     val lowFps: Boolean,
     val steadiness: Steadiness,
     /** Câte cadre se fac și se combină (mod Noapte). 1 = o singură fotografie. */
-    val burst: Int = 1
+    val burst: Int = 1,
+    /** Corecția de luminozitate aleasă de utilizator cu bara verticală, în trepte EV. */
+    val userEv: Float = 0f
 ) {
     val isManual: Boolean get() = manualIso != null && manualExposureNs != null
 
@@ -210,7 +212,8 @@ class SceneEngine {
         return Scene.AUTO
     }
 
-    fun plan(scene: Scene, input: SceneInput, caps: DeviceCaps): ShotPlan {
+    /** [userEv] = corecția de luminozitate aleasă de utilizator, adăugată peste ce alege scena. */
+    fun plan(scene: Scene, input: SceneInput, caps: DeviceCaps, userEv: Float = 0f): ShotPlan {
         val s = input.stats
         val steadiness = steadiness(input.gyro)
         val faceScene = scene == Scene.PORTRAIT || scene == Scene.NIGHT_PORTRAIT || scene == Scene.BACKLIT
@@ -236,6 +239,7 @@ class SceneEngine {
         val protectHighlights = scene == Scene.AUTO || scene == Scene.LANDSCAPE ||
             scene == Scene.LOW_LIGHT || scene == Scene.FOOD || scene == Scene.GREENERY || scene == Scene.PET
         if (protectHighlights && s.highlightFrac > 0.15f) bias -= 0.3f
+        bias += userEv
 
         val step = if (caps.evStep > 0f) caps.evStep else 1f
         val evSteps = (bias / step).roundToInt().coerceIn(caps.evMinSteps, caps.evMaxSteps)
@@ -290,7 +294,8 @@ class SceneEngine {
                 Scene.NIGHT -> 8
                 Scene.LOW_LIGHT, Scene.NIGHT_PORTRAIT -> 4
                 else -> 1
-            }
+            },
+            userEv = userEv
         )
     }
 
