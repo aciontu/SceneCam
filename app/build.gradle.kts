@@ -11,10 +11,10 @@ android {
         applicationId = "com.scenacam.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.9"
+        versionCode = 11
+        versionName = "2.0"
         ndk {
-            // Galaxy A56 este arm64; fără celelalte arhitecturi APK-ul e mult mai mic.
+            // Pixel 10a și Galaxy A56 sunt arm64; fără celelalte arhitecturi APK-ul e mult mai mic.
             abiFilters += "arm64-v8a"
         }
     }
@@ -53,4 +53,6 @@ dependencies {
     // Modelele AI sunt incluse în aplicație: funcționează fără internet.
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("com.google.mlkit:face-detection:16.1.7")
+    // Separă persoana de fundal, pentru estomparea făcută de aplicație.
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 }

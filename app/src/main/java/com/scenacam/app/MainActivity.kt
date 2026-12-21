@@ -47,7 +47,10 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
     private var soundPool: SoundPool? = null
     private var clickSound = 0
     private lateinit var bokehButton: TextView
-    private var bokehOn = false
+    private var softBlur = false
+
+    /** O extensie a telefonului (Night Sight sau Bokeh) face fotografia; analiza scenei e oprită. */
+    private val extensionOn: Boolean get() = controller?.extension != null
     private var surfaceW = 0
     private var surfaceH = 0
     private lateinit var shutter: View
@@ -94,10 +97,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         nightButton = findViewById(R.id.night_button)
         nightEnabled = getPreferences(Context.MODE_PRIVATE).getBoolean(PREF_NIGHT, true)
         nightButton.setOnClickListener {
-            nightEnabled = !nightEnabled
-            controller?.nightBurst = nightEnabled
-            getPreferences(Context.MODE_PRIVATE).edit().putBoolean(PREF_NIGHT, nightEnabled).apply()
-            renderNight()
+            cycleNight()
         }
 
         scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -150,7 +150,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
 
         setUpSound()
         bokehButton = findViewById(R.id.bokeh_button)
-        bokehButton.visibility = if (controller?.bokehInfo != null) View.VISIBLE else View.GONE
+        renderBokehButton()
         bokehButton.setOnClickListener { toggleBokeh() }
 
         // Bara de zoom stă pe previzualizare, cu 8dp deasupra rândului de butoane, oricât de mare e ecranul.
@@ -220,7 +220,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
                 MotionEvent.ACTION_POINTER_DOWN -> multiTouch = true
             }
             // O atingere simplă focalizează; un gest cu două degete face doar zoom.
-            if (event.actionMasked == MotionEvent.ACTION_UP && !multiTouch && !bokehOn && v.width > 0 && v.height > 0) {
+            if (event.actionMasked == MotionEvent.ACTION_UP && !multiTouch && !extensionOn && v.width > 0 && v.height > 0) {
                 val x = (event.x / v.width).coerceIn(0f, 1f)
                 val y = (event.y / v.height).coerceIn(0f, 1f)
                 controller?.focusAt(x, y)
@@ -245,9 +245,39 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         findViewById<AspectFrameLayout>(R.id.preview_frame).setAspect(longSide, shortSide)
     }
 
+    /** Noapte+ (rafala aplicației) → Night Sight (dacă telefonul îl oferă) → oprit. */
+    private fun cycleNight() {
+        val c = controller ?: return
+        if (c.busy) return
+        val google = c.nightInfo
+        when {
+            google != null && c.extension === google -> {
+                setNightBurst(false)
+                switchExtension(null)
+            }
+            nightEnabled && google != null -> switchExtension(google)
+            else -> setNightBurst(!nightEnabled)
+        }
+        renderNight()
+    }
+
+    private fun setNightBurst(on: Boolean) {
+        nightEnabled = on
+        controller?.nightBurst = on
+        getPreferences(Context.MODE_PRIVATE).edit().putBoolean(PREF_NIGHT, on).apply()
+    }
+
     private fun renderNight() {
-        nightButton.text = getString(if (nightEnabled) R.string.night_on else R.string.night_off)
-        nightButton.setTextColor(if (nightEnabled) 0xFFFFD54F.toInt() else 0xFF9E9E9E.toInt())
+        val c = controller
+        val google = c?.nightInfo != null && c.extension === c.nightInfo
+        nightButton.text = getString(
+            when {
+                google -> R.string.night_sight
+                nightEnabled -> R.string.night_on
+                else -> R.string.night_off
+            }
+        )
+        nightButton.setTextColor(if (google || nightEnabled) 0xFFFFD54F.toInt() else 0xFF9E9E9E.toInt())
     }
 
     private fun applyZoom(ratio: Float, fromSlider: Boolean = false) {
@@ -295,8 +325,8 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         if (!fromSlider) brightnessSlider.setValue((value + EV_RANGE) / (2f * EV_RANGE))
         if (c == null) return
 
-        if (bokehOn) {
-            c.bokehEvSteps = Math.round(value / step)
+        if (extensionOn) {
+            c.extEvSteps = Math.round(value / step)
             c.refreshPreview()
             return
         }
@@ -311,7 +341,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
 
     private fun renderStyle() {
         styleButton.text = getString(R.string.style_label, style.title)
-        if (bokehOn) renderBokeh()
+        if (extensionOn) renderExtension()
     }
 
     private fun setUpSound() {
@@ -345,19 +375,34 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
 
     private fun toggleBokeh() {
         val c = controller ?: return
-        if (c.bokehInfo == null) return
-        bokehOn = !bokehOn
+        if (c.busy) return
+        val phone = c.bokehInfo
+        if (phone == null) {
+            // Telefonul nu oferă Bokeh: aplicația estompează fundalul la salvare, în orice mod.
+            softBlur = !softBlur
+            c.softBlur = softBlur
+            renderBokehButton()
+            if (extensionOn) renderExtension()
+            if (softBlur) Toast.makeText(this, R.string.soft_blur_hint, Toast.LENGTH_LONG).show()
+            return
+        }
+        switchExtension(if (c.extension === phone) null else phone)
+        renderNight()
+    }
+
+    /** Repornește camera cu extensia dată sau, pentru null, în modul normal. */
+    private fun switchExtension(info: ExtensionInfo?) {
+        val c = controller ?: return
         c.stop()
-        c.bokeh = bokehOn
+        c.extension = info
         shutter.setBackgroundResource(R.drawable.shutter)
         overlay.setFaces(emptyList())
         overlay.clearTap()
         val size = c.activePreviewSize
         setPreviewAspect(size.width, size.height)
-        // În Bokeh, zoomul și luminozitatea merg doar dacă procesarea telefonului le acceptă.
-        val info = c.bokehInfo
-        val zoomOk = !bokehOn || info?.zoomSupported == true
-        val evOk = !bokehOn || info?.evSupported == true
+        // Cu o extensie, zoomul și luminozitatea merg doar dacă procesarea telefonului le acceptă.
+        val zoomOk = info == null || info.zoomSupported
+        val evOk = info == null || info.evSupported
         zoomSlider.isEnabled = zoomOk
         zoomText.isEnabled = zoomOk
         zoomBar.alpha = if (zoomOk) 1f else 0.35f
@@ -365,8 +410,9 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         brightnessText.isEnabled = evOk
         brightnessBar.alpha = if (evOk) 1f else 0.35f
         if (!zoomOk) applyZoom(1f)
-        c.bokehEvSteps = if (evOk) Math.round(userEv / (c.caps.evStep.takeIf { it > 0f } ?: 0.1f)) else 0
-        renderBokeh()
+        c.extEvSteps = if (evOk) Math.round(userEv / (c.caps.evStep.takeIf { it > 0f } ?: 0.1f)) else 0
+        renderBokehButton()
+        renderExtension()
         if (size.width == surfaceW && size.height == surfaceH) {
             startCameraIfReady()
         } else {
@@ -376,11 +422,19 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         }
     }
 
-    private fun renderBokeh() {
-        bokehButton.setTextColor(if (bokehOn) 0xFFFFC107.toInt() else 0xFFFFFFFF.toInt())
-        if (bokehOn) {
-            sceneText.text = getString(R.string.bokeh_scene)
-            val settings = StringBuilder(getString(R.string.bokeh_settings))
+    private fun renderBokehButton() {
+        val c = controller
+        val on = softBlur || (c?.bokehInfo != null && c.extension === c.bokehInfo)
+        bokehButton.setTextColor(if (on) 0xFFFFC107.toInt() else 0xFFFFFFFF.toInt())
+    }
+
+    private fun renderExtension() {
+        val info = controller?.extension
+        if (info != null) {
+            val night = info.type == ExtensionSupport.NIGHT
+            sceneText.text = getString(if (night) R.string.night_sight_scene else R.string.bokeh_scene)
+            val settings = StringBuilder(getString(if (night) R.string.night_sight_settings else R.string.bokeh_settings))
+            if (softBlur) settings.append(" · ").append(getString(R.string.soft_blur_tag))
             if (style != PhotoStyle.ORIGINAL) settings.append(" · ").append(style.title)
             settingsText.text = settings.toString()
             detailText.text = getString(R.string.bokeh_detail)
@@ -489,7 +543,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
 
     override fun onAnalysis(result: AnalysisResult) {
         val c = controller ?: return
-        if (bokehOn) return
+        if (extensionOn) return
         val input = SceneInput(
             stats = result.stats,
             faces = result.faces,
@@ -511,7 +565,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         render(plan, input, detected)
     }
 
-    override fun onPhotoSaved(uri: Uri?, plan: ShotPlan, merged: Int) {
+    override fun onPhotoSaved(uri: Uri?, plan: ShotPlan, merged: Int, blur: BlurResult) {
         if (uri == null) {
             Toast.makeText(this, R.string.save_failed, Toast.LENGTH_LONG).show()
             return
@@ -521,6 +575,11 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
             getString(R.string.saved_merged, plan.scene.title, merged)
         } else {
             getString(R.string.saved, plan.scene.title)
+        } + when (blur) {
+            BlurResult.OFF -> ""
+            BlurResult.DONE -> " · " + getString(R.string.soft_blur_tag)
+            BlurResult.NO_PERSON -> " · " + getString(R.string.soft_blur_no_person)
+            BlurResult.FAILED -> " · " + getString(R.string.soft_blur_failed)
         }
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
@@ -582,6 +641,7 @@ class MainActivity : Activity(), CameraController.Listener, SurfaceHolder.Callba
         }
         if (plan.meterRect != null) sb.append(" · ").append(getString(R.string.face_metering))
         if (nightEnabled && plan.burst > 1) sb.append(" · ").append(getString(R.string.frames, plan.burst))
+        if (softBlur) sb.append(" · ").append(getString(R.string.soft_blur_tag))
         if (style != PhotoStyle.ORIGINAL) sb.append(" · ").append(style.title)
         settingsText.text = sb.toString()
 

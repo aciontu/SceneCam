@@ -17,8 +17,11 @@ import android.view.Surface
 import java.util.concurrent.Executor
 import kotlin.math.abs
 
-/** Dimensiunile cu care lucrează extensia Bokeh a producătorului. */
-data class BokehInfo(
+/** O extensie a producătorului (Night Sight, Bokeh) și dimensiunile cu care lucrează. */
+data class ExtensionInfo(
+    /** Una dintre valorile CameraExtensionCharacteristics.EXTENSION_*. */
+    val type: Int,
+    val title: String,
     val previewSize: Size,
     val jpegSize: Size,
     /** Extensia acceptă compensarea de expunere (bara de luminozitate). */
@@ -28,18 +31,19 @@ data class BokehInfo(
 )
 
 @TargetApi(31)
-object BokehSupport {
+object ExtensionSupport {
 
-    const val EXTENSION = CameraExtensionCharacteristics.EXTENSION_BOKEH
+    const val BOKEH = CameraExtensionCharacteristics.EXTENSION_BOKEH
+    const val NIGHT = CameraExtensionCharacteristics.EXTENSION_NIGHT
 
-    /** Întoarce null dacă telefonul nu oferă Bokeh aplicațiilor terțe. */
-    fun query(manager: CameraManager, cameraId: String): BokehInfo? {
+    /** Întoarce null dacă telefonul nu oferă extensia [type] aplicațiilor terțe. */
+    fun query(manager: CameraManager, cameraId: String, type: Int, title: String): ExtensionInfo? {
         if (Build.VERSION.SDK_INT < 31) return null
         return try {
             val ext = manager.getCameraExtensionCharacteristics(cameraId)
-            if (!ext.supportedExtensions.contains(EXTENSION)) return null
-            val previews = ext.getExtensionSupportedSizes(EXTENSION, SurfaceTexture::class.java)
-            val jpegs = ext.getExtensionSupportedSizes(EXTENSION, ImageFormat.JPEG)
+            if (!ext.supportedExtensions.contains(type)) return null
+            val previews = ext.getExtensionSupportedSizes(type, SurfaceTexture::class.java)
+            val jpegs = ext.getExtensionSupportedSizes(type, ImageFormat.JPEG)
             if (previews.isEmpty() || jpegs.isEmpty()) return null
 
             val fourThree = jpegs.filter { abs(it.width.toFloat() / it.height - 4f / 3f) < 0.02f }
@@ -53,14 +57,16 @@ object BokehSupport {
                 ?: return null
             val keys: Set<CaptureRequest.Key<*>> = if (Build.VERSION.SDK_INT >= 33) {
                 try {
-                    ext.getAvailableCaptureRequestKeys(EXTENSION)
+                    ext.getAvailableCaptureRequestKeys(type)
                 } catch (e: Exception) {
                     emptySet()
                 }
             } else {
                 emptySet()
             }
-            BokehInfo(
+            ExtensionInfo(
+                type,
+                title,
                 preview,
                 jpeg,
                 keys.contains(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION),
@@ -73,25 +79,29 @@ object BokehSupport {
 }
 
 /**
- * Sesiune de cameră care folosește procesarea Bokeh a producătorului (Camera2 Extensions):
- * previzualizarea și fotografia ies cu fundalul estompat de telefon, nu de aplicație.
+ * Sesiune de cameră care folosește procesarea producătorului (Camera2 Extensions): fotografia
+ * iese prelucrată de telefon (Night Sight, fundal estompat), nu de aplicație.
  *
  * Toate metodele se apelează de pe firul camerei.
  */
 @TargetApi(31)
-class BokehSession(
+class ExtensionSession(
     manager: CameraManager,
     cameraId: String,
+    private val info: ExtensionInfo,
     private val handler: Handler,
     private val events: Events
 ) {
 
     interface Events {
-        fun onBokehReady()
-        fun onBokehFailed(message: String)
+        fun onExtensionReady()
+        fun onExtensionFailed(message: String)
 
         /** Fotografia nu a putut fi făcută. Reușita se vede prin sosirea imaginii JPEG. */
-        fun onBokehCaptureFailed()
+        fun onExtensionCaptureFailed()
+
+        /** Cadrele au fost făcute și telefonul le prelucrează: poate fi mișcat. */
+        fun onExtensionProcessing()
     }
 
     private val executor = Executor { handler.post(it) }
@@ -100,7 +110,7 @@ class BokehSession(
     /** Setările pe care extensia le acceptă; restul sunt hotărâte de telefon. */
     private val keys: Set<CaptureRequest.Key<*>> = try {
         if (Build.VERSION.SDK_INT >= 33) {
-            manager.getCameraExtensionCharacteristics(cameraId).getAvailableCaptureRequestKeys(BokehSupport.EXTENSION)
+            manager.getCameraExtensionCharacteristics(cameraId).getAvailableCaptureRequestKeys(info.type)
         } else {
             emptySet()
         }
@@ -111,23 +121,23 @@ class BokehSession(
     fun open(device: CameraDevice, preview: Surface, jpeg: Surface) {
         try {
             val config = ExtensionSessionConfiguration(
-                BokehSupport.EXTENSION,
+                info.type,
                 listOf(OutputConfiguration(preview), OutputConfiguration(jpeg)),
                 executor,
                 object : CameraExtensionSession.StateCallback() {
                     override fun onConfigured(s: CameraExtensionSession) {
                         session = s
-                        events.onBokehReady()
+                        events.onExtensionReady()
                     }
 
                     override fun onConfigureFailed(s: CameraExtensionSession) {
-                        events.onBokehFailed("Modul Bokeh nu a putut fi pornit")
+                        events.onExtensionFailed("Modul ${info.title} nu a putut fi pornit")
                     }
                 }
             )
             device.createExtensionSession(config)
         } catch (e: Exception) {
-            events.onBokehFailed("Modul Bokeh nu a putut fi pornit: ${e.message}")
+            events.onExtensionFailed("Modul ${info.title} nu a putut fi pornit: ${e.message}")
         }
     }
 
@@ -145,7 +155,7 @@ class BokehSession(
     }
 
     fun capture(device: CameraDevice, jpeg: Surface, zoom: Float, jpegOrientation: Int, evSteps: Int) {
-        val s = session ?: throw IllegalStateException("sesiunea Bokeh nu e pregătită")
+        val s = session ?: throw IllegalStateException("camera încă pornește")
         val b = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
         b.addTarget(jpeg)
         b.set(CaptureRequest.JPEG_QUALITY, 97.toByte())
@@ -153,12 +163,16 @@ class BokehSession(
         setZoom(b, zoom)
         setEv(b, evSteps)
         s.capture(b.build(), executor, object : CameraExtensionSession.ExtensionCaptureCallback() {
+            override fun onCaptureProcessStarted(session: CameraExtensionSession, request: CaptureRequest) {
+                events.onExtensionProcessing()
+            }
+
             override fun onCaptureFailed(session: CameraExtensionSession, request: CaptureRequest) {
-                events.onBokehCaptureFailed()
+                events.onExtensionCaptureFailed()
             }
 
             override fun onCaptureSequenceAborted(session: CameraExtensionSession, sequenceId: Int) {
-                events.onBokehCaptureFailed()
+                events.onExtensionCaptureFailed()
             }
         })
     }

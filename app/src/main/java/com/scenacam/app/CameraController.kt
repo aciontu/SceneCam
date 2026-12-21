@@ -55,7 +55,7 @@ class CameraController(private val context: Context, private val listener: Liste
     interface Listener {
         fun onAnalysis(result: AnalysisResult)
         /** [merged] = câte cadre au fost combinate (1 = fotografie simplă). */
-        fun onPhotoSaved(uri: Uri?, plan: ShotPlan, merged: Int)
+        fun onPhotoSaved(uri: Uri?, plan: ShotPlan, merged: Int, blur: BlurResult)
         fun onCameraError(message: String)
 
         /** Captura a început: de acum telefonul trebuie ținut nemișcat. [frames] = câte cadre se fac. */
@@ -76,27 +76,37 @@ class CameraController(private val context: Context, private val listener: Liste
     val jpegSize: Size
 
     /** Nenul dacă telefonul oferă Bokeh-ul producătorului aplicațiilor terțe. */
-    val bokehInfo: BokehInfo?
+    val bokehInfo: ExtensionInfo?
 
-    /** Mod Bokeh. Se schimbă doar cât camera e oprită (între stop() și start()). */
+    /** Nenul dacă telefonul oferă modul lui de noapte (Night Sight pe Pixel) aplicațiilor terțe. */
+    val nightInfo: ExtensionInfo?
+
+    /** Extensia folosită acum, sau null = modul normal. Se schimbă doar cât camera e oprită. */
     @Volatile
-    var bokeh = false
+    var extension: ExtensionInfo? = null
+
+    /** Estomparea fundalului făcută de aplicație la salvare (pe telefoane fără Bokeh propriu). */
+    @Volatile
+    var softBlur = false
+
+    /** O fotografie e în curs; modul nu trebuie schimbat acum. */
+    val busy: Boolean get() = capturing
+
+    private val segmenter = PersonSegmenter()
 
     /** Dimensiunea pe care trebuie să o aibă suprafața de previzualizare în modul curent. */
     val activePreviewSize: Size
-        get() {
-            val info = bokehInfo
-            return if (bokeh && info != null) info.previewSize else previewSize
-        }
+        get() = extension?.previewSize ?: previewSize
 
-    /** Corecția de luminozitate în modul Bokeh, în pașii aparatului (acolo nu există plan de scenă). */
+    /** Corecția de luminozitate când lucrează o extensie, în pașii aparatului (acolo nu există plan de scenă). */
     @Volatile
-    var bokehEvSteps = 0
+    var extEvSteps = 0
 
-    private var bokehSession: BokehSession? = null
-    private var bokehInFlight = false
+    private var extSession: ExtensionSession? = null
+    private var extInFlight = false
+    private var extFinished = true
     private var shotFallbackDegrees = -1
-    private val bokehTimeout = Runnable { bokehCaptureFailed() }
+    private val extTimeout = Runnable { extCaptureFailed() }
     private val analysisSize: Size
     val caps: DeviceCaps
     val hardwareLevel: String
@@ -141,6 +151,9 @@ class CameraController(private val context: Context, private val listener: Liste
     private val burstFrames = ArrayList<ByteArray>()
     private val burstTimeout = Runnable { finishBurst(true) }
 
+    /** Rezultatul estompării pentru fotografia care se salvează; folosit doar de pe firul de salvare. */
+    private var blurResult = BlurResult.OFF
+
     /** Prelucrarea și salvarea fotografiilor, separat de firul camerei. */
     private val saveExecutor = Executors.newSingleThreadExecutor()
 
@@ -175,6 +188,8 @@ class CameraController(private val context: Context, private val listener: Liste
     private var plan: ShotPlan = ShotPlan.DEFAULT
     private var shotPlan: ShotPlan = ShotPlan.DEFAULT
     private var tapRect: NormRect? = null
+
+    @Volatile
     private var capturing = false
     private val clearTap = Runnable {
         tapRect = null
@@ -190,7 +205,8 @@ class CameraController(private val context: Context, private val listener: Liste
         chars = manager.getCameraCharacteristics(cameraId)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: Rect(0, 0, 4000, 3000)
-        bokehInfo = BokehSupport.query(manager, cameraId)
+        bokehInfo = ExtensionSupport.query(manager, cameraId, ExtensionSupport.BOKEH, "Bokeh")
+        nightInfo = ExtensionSupport.query(manager, cameraId, ExtensionSupport.NIGHT, "Night Sight")
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList() ?: emptyList()
@@ -295,8 +311,7 @@ class CameraController(private val context: Context, private val listener: Liste
         val h = Handler(ct.looper)
         handler = h
 
-        val info = bokehInfo
-        val stillSize = if (bokeh && info != null) info.jpegSize else jpegSize
+        val stillSize = extension?.jpegSize ?: jpegSize
         val jr = ImageReader.newInstance(stillSize.width, stillSize.height, ImageFormat.JPEG, 4)
         jr.setOnImageAvailableListener({ reader -> saveJpeg(reader) }, h)
         jpegReader = jr
@@ -313,9 +328,9 @@ class CameraController(private val context: Context, private val listener: Liste
 
     fun stop() {
         handler?.removeCallbacksAndMessages(null)
-        bokehSession?.close()
-        bokehSession = null
-        bokehInFlight = false
+        extSession?.close()
+        extSession = null
+        extInFlight = false
         try {
             session?.close()
         } catch (ignored: Exception) {
@@ -353,6 +368,7 @@ class CameraController(private val context: Context, private val listener: Liste
     fun release() {
         stop()
         analyzer.close()
+        saveExecutor.execute { segmenter.close() }
         saveExecutor.shutdown()
     }
 
@@ -366,7 +382,7 @@ class CameraController(private val context: Context, private val listener: Liste
         }
     }
 
-    /** Retrimite setările previzualizării (de exemplu după o schimbare de luminozitate în modul Bokeh). */
+    /** Retrimite setările previzualizării (de exemplu după o schimbare de luminozitate cu o extensie activă). */
     fun refreshPreview() {
         handler?.post { applyPreview() }
     }
@@ -385,8 +401,8 @@ class CameraController(private val context: Context, private val listener: Liste
     fun focusAt(xUpright: Float, yUpright: Float) {
         val h = handler ?: return
         h.post {
-            // În modul Bokeh focalizarea e hotărâtă de procesarea telefonului.
-            if (bokehSession != null) return@post
+            // Cu o extensie activă focalizarea e hotărâtă de procesarea telefonului.
+            if (extSession != null) return@post
             val half = 0.08f
             tapRect = NormRect(xUpright - half, yUpright - half, xUpright + half, yUpright + half)
                 .clamped()
@@ -417,19 +433,22 @@ class CameraController(private val context: Context, private val listener: Liste
             if (capturing) return@post
             val orientation = (sensorOrientation + deviceOrientation + 360) % 360
 
-            val bs = bokehSession
+            val bs = extSession
             if (bs != null) {
                 capturing = true
-                bokehInFlight = true
-                shotPlan = ShotPlan.DEFAULT.copy(scene = Scene.PORTRAIT)
+                extInFlight = true
+                extFinished = false
+                shotPlan = ShotPlan.DEFAULT.copy(
+                    scene = if (extension?.type == ExtensionSupport.NIGHT) Scene.NIGHT else Scene.PORTRAIT
+                )
                 shotFallbackDegrees = orientation
                 try {
-                    bs.capture(dev, reader.surface, zoom, orientation, bokehEvSteps)
+                    bs.capture(dev, reader.surface, zoom, orientation, extEvSteps)
                     main.post { listener.onCaptureStarted(2) }
-                    h.postDelayed(bokehTimeout, 10000)
+                    h.postDelayed(extTimeout, EXTENSION_TIMEOUT_MS)
                 } catch (e: Exception) {
                     capturing = false
-                    bokehInFlight = false
+                    extInFlight = false
                     fail("Fotografia nu a putut fi făcută: ${e.message}")
                 }
                 return@post
@@ -513,21 +532,26 @@ class CameraController(private val context: Context, private val listener: Liste
         val jr = jpegReader ?: return
         val yr = yuvReader ?: return
         val h = handler ?: return
-        if (bokeh && bokehInfo != null && Build.VERSION.SDK_INT >= 31) {
-            val bs = BokehSession(manager, cameraId, h, object : BokehSession.Events {
-                override fun onBokehReady() {
+        val info = extension
+        if (info != null && Build.VERSION.SDK_INT >= 31) {
+            val bs = ExtensionSession(manager, cameraId, info, h, object : ExtensionSession.Events {
+                override fun onExtensionReady() {
                     applyPreview()
                 }
 
-                override fun onBokehFailed(message: String) {
+                override fun onExtensionFailed(message: String) {
                     fail(message)
                 }
 
-                override fun onBokehCaptureFailed() {
-                    bokehCaptureFailed()
+                override fun onExtensionCaptureFailed() {
+                    extCaptureFailed()
+                }
+
+                override fun onExtensionProcessing() {
+                    if (extInFlight) signalExtFinished()
                 }
             })
-            bokehSession = bs
+            extSession = bs
             bs.open(camera, surface, jr.surface)
             return
         }
@@ -551,21 +575,28 @@ class CameraController(private val context: Context, private val listener: Liste
         }
     }
 
-    private fun bokehCaptureFailed() {
-        if (!bokehInFlight) return
-        bokehInFlight = false
+    private fun extCaptureFailed() {
+        if (!extInFlight) return
+        extInFlight = false
         capturing = false
-        handler?.removeCallbacks(bokehTimeout)
-        main.post { listener.onCaptureFinished(2) }
+        handler?.removeCallbacks(extTimeout)
+        signalExtFinished()
         fail("Captura a eșuat")
+    }
+
+    /** Anunță o singură dată pe fotografie că telefonul poate fi mișcat. */
+    private fun signalExtFinished() {
+        if (extFinished) return
+        extFinished = true
+        main.post { listener.onCaptureFinished(2) }
     }
 
     private fun applyPreview() {
         val dev = device ?: return
         val surface = previewSurface ?: return
-        val bs = bokehSession
+        val bs = extSession
         if (bs != null) {
-            bs.applyPreview(dev, surface, zoom, bokehEvSteps)
+            bs.applyPreview(dev, surface, zoom, extEvSteps)
             return
         }
         val ses = session ?: return
@@ -711,11 +742,11 @@ class CameraController(private val context: Context, private val listener: Liste
             image.close()
         }
 
-        if (bokehInFlight) {
-            bokehInFlight = false
+        if (extInFlight) {
+            extInFlight = false
             capturing = false
-            handler?.removeCallbacks(bokehTimeout)
-            main.post { listener.onCaptureFinished(2) }
+            handler?.removeCallbacks(extTimeout)
+            signalExtFinished()
             dispatch(listOf(bytes), shotFallbackDegrees)
             return
         }
@@ -745,18 +776,20 @@ class CameraController(private val context: Context, private val listener: Liste
         val used = shotPlan
         val tune = ColorTune.forShot(used.scene, style)
         try {
-            saveExecutor.execute { writePhoto(frames, used, tune, fallbackDegrees) }
+            val blur = softBlur && extension?.type != ExtensionSupport.BOKEH
+            saveExecutor.execute { writePhoto(frames, used, tune, fallbackDegrees, blur) }
         } catch (e: Exception) {
-            main.post { listener.onPhotoSaved(null, used, 1) }
+            main.post { listener.onPhotoSaved(null, used, 1, BlurResult.OFF) }
         }
     }
 
-    private fun writePhoto(frames: List<ByteArray>, used: ShotPlan, tune: ColorTune, fallbackDegrees: Int) {
+    private fun writePhoto(frames: List<ByteArray>, used: ShotPlan, tune: ColorTune, fallbackDegrees: Int, blur: Boolean) {
+        blurResult = if (blur) BlurResult.FAILED else BlurResult.OFF
         val original = frames[0]
-        val night = if (frames.size > 1) mergeNight(frames, tune, used.userEv) else null
+        val night = if (frames.size > 1) mergeNight(frames, tune, used.userEv, blur) else null
         val merged = night?.second ?: 1
         // Dacă prelucrarea nu reușește, salvăm fotografia neschimbată.
-        val bytes = night?.first ?: stylize(original, tune, fallbackDegrees) ?: original
+        val bytes = night?.first ?: stylize(original, tune, fallbackDegrees, blur) ?: original
         var uri: Uri? = null
         try {
             val name = "ScenaCam_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".jpg"
@@ -778,11 +811,12 @@ class CameraController(private val context: Context, private val listener: Liste
             uri = null
         }
         val saved = uri
-        main.post { listener.onPhotoSaved(saved, used, merged) }
+        val blurred = blurResult
+        main.post { listener.onPhotoSaved(saved, used, merged, blurred) }
     }
 
     /** Aplică reglajul de culoare. Întoarce null dacă nu e nimic de făcut sau dacă prelucrarea eșuează. */
-    private fun stylize(bytes: ByteArray, tune: ColorTune, fallbackDegrees: Int = -1): ByteArray? {
+    private fun stylize(bytes: ByteArray, tune: ColorTune, fallbackDegrees: Int, blur: Boolean): ByteArray? {
         var src: Bitmap? = null
         try {
             var degrees = exifDegrees(bytes)
@@ -798,10 +832,10 @@ class CameraController(private val context: Context, private val listener: Liste
                     fixRotation = true
                 }
             }
-            if (tune.isIdentity && !fixRotation) return null
+            if (tune.isIdentity && !fixRotation && !blur) return null
             val source = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
             src = source
-            return render(source, degrees, tune)
+            return render(source, degrees, tune, blur)
         } catch (t: Throwable) {
             // inclusiv lipsă de memorie la fotografii foarte mari
             return null
@@ -814,7 +848,7 @@ class CameraController(private val context: Context, private val listener: Liste
      * Mod Noapte: aliniază și combină cadrele rafalei. Întoarce JPEG-ul și numărul de cadre combinate,
      * sau null dacă nu s-a putut (atunci se salvează primul cadru).
      */
-    private fun mergeNight(frames: List<ByteArray>, tune: ColorTune, userEv: Float): Pair<ByteArray, Int>? {
+    private fun mergeNight(frames: List<ByteArray>, tune: ColorTune, userEv: Float, blur: Boolean): Pair<ByteArray, Int>? {
         var stacker: FrameStacker? = null
         var work: Bitmap? = null
         try {
@@ -849,7 +883,7 @@ class CameraController(private val context: Context, private val listener: Liste
             result.release()
             stacker = null
 
-            val jpeg = render(target, degrees, tune) ?: return null
+            val jpeg = render(target, degrees, tune, blur) ?: return null
             return Pair(jpeg, merged)
         } catch (t: Throwable) {
             return null
@@ -871,11 +905,11 @@ class CameraController(private val context: Context, private val listener: Liste
     }
 
     /** Rotește pixelii (recodarea pierde eticheta de orientare), aplică reglajul de culoare și codează JPEG. */
-    private fun render(source: Bitmap, degrees: Int, tune: ColorTune): ByteArray? {
+    private fun render(source: Bitmap, degrees: Int, tune: ColorTune, blur: Boolean): ByteArray? {
         var dst: Bitmap? = null
         try {
             val out = ByteArrayOutputStream(4 * 1024 * 1024)
-            if (degrees == 0 && tune.isIdentity) {
+            if (degrees == 0 && tune.isIdentity && !blur) {
                 return if (source.compress(Bitmap.CompressFormat.JPEG, 95, out)) out.toByteArray() else null
             }
             val swap = degrees == 90 || degrees == 270
@@ -890,10 +924,49 @@ class CameraController(private val context: Context, private val listener: Liste
             val paint = Paint(Paint.FILTER_BITMAP_FLAG)
             if (!tune.isIdentity) paint.colorFilter = ColorMatrixColorFilter(ColorMatrix(tune.matrix()))
             Canvas(target).drawBitmap(source, transform, paint)
+            if (blur) blurResult = blurBackground(target)
 
             return if (target.compress(Bitmap.CompressFormat.JPEG, 95, out)) out.toByteArray() else null
         } finally {
             dst?.recycle()
+        }
+    }
+
+    /**
+     * Estompează fundalul direct în [photo] (deja rotită în picioare). La orice eșec fotografia rămâne
+     * neestompată: lucrul cu fotografia întreagă începe abia după ce masca și fundalul sunt gata.
+     */
+    private fun blurBackground(photo: Bitmap): BlurResult {
+        var small: Bitmap? = null
+        try {
+            val scale = min(1f, BLUR_WORK_SIZE / max(photo.width, photo.height))
+            val w = max(1, (photo.width * scale).roundToInt())
+            val h = max(1, (photo.height * scale).roundToInt())
+            val reduced = Bitmap.createScaledBitmap(photo, w, h, true)
+            small = reduced
+            val mask = segmenter.mask(reduced) ?: return BlurResult.FAILED
+            val pixels = IntArray(w * h)
+            reduced.getPixels(pixels, 0, w, 0, 0, w, h)
+            var covered = 0.0
+            for (v in mask) covered += v
+            if (covered / mask.size < PortraitBlur.MIN_COVERAGE) return BlurResult.NO_PERSON
+
+            val portrait = PortraitBlur(w, h, pixels, mask)
+            val strip = 64
+            val buffer = IntArray(photo.width * strip)
+            var y = 0
+            while (y < photo.height) {
+                val rows = min(strip, photo.height - y)
+                photo.getPixels(buffer, 0, photo.width, 0, y, photo.width, rows)
+                portrait.composeRows(buffer, photo.width, photo.height, y, rows)
+                photo.setPixels(buffer, 0, photo.width, 0, y, photo.width, rows)
+                y += rows
+            }
+            return BlurResult.DONE
+        } catch (t: Throwable) {
+            return BlurResult.FAILED
+        } finally {
+            if (small !== photo) small?.recycle()
         }
     }
 
@@ -921,5 +994,13 @@ class CameraController(private val context: Context, private val listener: Liste
         } catch (e: IllegalArgumentException) {
             // suprafața nu mai e validă
         }
+    }
+
+    companion object {
+        /** Night Sight poate aduna cadre câteva secunde și apoi le prelucrează. */
+        private const val EXTENSION_TIMEOUT_MS = 30000L
+
+        /** Latura lungă a copiei pe care se calculează masca și fundalul estompat. */
+        private const val BLUR_WORK_SIZE = 1024f
     }
 }

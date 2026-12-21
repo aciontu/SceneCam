@@ -24,9 +24,16 @@
     <string name="user_ev">tu %1$+.1f</string>
     <string name="bokeh">Bokeh</string>
     <string name="bokeh_scene">🙂  Portret Bokeh</string>
-    <string name="bokeh_settings">Fundal estompat de Samsung</string>
+    <string name="bokeh_settings">Fundal estompat de telefon</string>
     <string name="bokeh_detail">Recunoașterea scenei e oprită în acest mod</string>
     <string name="night_on">Noapte+ ✓</string>
+    <string name="night_sight">Night Sight</string>
+    <string name="night_sight_scene">🌙  Night Sight</string>
+    <string name="night_sight_settings">Prelucrare de noapte a telefonului · ține-l nemișcat</string>
+    <string name="soft_blur_tag">fundal estompat</string>
+    <string name="soft_blur_no_person">fără estompare, nu am găsit o persoană</string>
+    <string name="soft_blur_failed">estomparea nu a reușit</string>
+    <string name="soft_blur_hint">Fundalul va fi estompat în poza salvată, în spatele persoanelor</string>
     <string name="night_off">Noapte+ ✕</string>
     <string name="frames">%1$d cadre</string>
     <string name="hold_still">Mod noapte: ține telefonul nemișcat (%1$d cadre)</string>

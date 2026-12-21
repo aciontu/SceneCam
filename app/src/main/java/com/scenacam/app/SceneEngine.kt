@@ -271,7 +271,10 @@ class SceneEngine {
             if (t < tMin) t = tMin
             val iso = (target / t).coerceIn(caps.isoMin.toDouble(), caps.isoMax.toDouble())
             val stops = abs(log2(t / baseT))
-            if (stops >= 0.4 || gain > 1.05) {
+            // În lumină bună lăsăm expunerea automată: telefonul își aplică atunci propria prelucrare
+            // (HDR+ pe Pixel). Trecem pe manual doar ca să înghețăm mișcarea, când diferența contează.
+            val worthIt = if (dark) stops >= 0.4 || gain > 1.05 else t < baseT && stops >= 1.0
+            if (worthIt) {
                 manualIso = iso.roundToInt()
                 manualExp = (t * 1e9).roundToLong().coerceIn(caps.expMinNs, caps.expMaxNs)
             }
